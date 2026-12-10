@@ -1,4 +1,4 @@
-/* 模型请求层：浏览器直连 Gemini / OpenAI 兼容接口，支持流式输出与中断 */
+/* 模型请求层：浏览器直连 Gemini / OpenAI 兼容接口，支持图片、文件、流式输出与中断 */
 
 const GEMINI_DEFAULT_BASE = 'https://generativelanguage.googleapis.com/v1beta';
 const OPENAI_DEFAULT_BASE = 'https://api.openai.com/v1';
@@ -8,6 +8,11 @@ function normalizeBase(url, fallback) {
   if (!base) return fallback;
   if (!/^https?:\/\//i.test(base)) base = 'https://' + base;
   return base;
+}
+
+function dataUrlToBase64(dataUrl) {
+  const comma = String(dataUrl || '').indexOf(',');
+  return comma >= 0 ? dataUrl.slice(comma + 1) : '';
 }
 
 async function buildError(response) {
@@ -98,6 +103,33 @@ async function* parseSSE(response) {
 }
 
 /* ---------- Gemini ---------- */
+function geminiParts(message) {
+  const parts = [];
+  if (message.content) parts.push({ text: message.content });
+  for (const attachment of message.attachments || []) {
+    if (!attachment) continue;
+    if (attachment.kind === 'image' && attachment.dataUrl) {
+      parts.push({
+        inlineData: {
+          mimeType: attachment.mime || 'image/jpeg',
+          data: dataUrlToBase64(attachment.dataUrl),
+        },
+      });
+    } else if (attachment.mime === 'application/pdf' && attachment.dataUrl) {
+      parts.push({
+        inlineData: {
+          mimeType: 'application/pdf',
+          data: dataUrlToBase64(attachment.dataUrl),
+        },
+      });
+    } else if (typeof attachment.text === 'string' && attachment.text) {
+      parts.push({ text: `文件「${attachment.name}」的内容：\n\n${attachment.text}` });
+    }
+  }
+  if (!parts.length) parts.push({ text: '' });
+  return parts;
+}
+
 async function* streamGemini(config, messages, { systemPrompt, signal }) {
   const base = normalizeBase(config.baseUrl, GEMINI_DEFAULT_BASE);
   const model = String(config.model || '').trim().replace(/^models\//, '');
@@ -106,13 +138,14 @@ async function* streamGemini(config, messages, { systemPrompt, signal }) {
   // 合并相邻同角色消息，避免部分接口要求 user/model 交替
   const contents = [];
   for (const message of messages) {
-    if (!message.content) continue;
+    if (!message.content && !(message.attachments || []).length) continue;
     const role = message.role === 'assistant' ? 'model' : 'user';
+    const parts = geminiParts(message);
     const last = contents[contents.length - 1];
     if (last && last.role === role) {
-      last.parts.push({ text: message.content });
+      last.parts.push(...parts);
     } else {
-      contents.push({ role, parts: [{ text: message.content }] });
+      contents.push({ role, parts });
     }
   }
 
@@ -165,6 +198,32 @@ async function* streamGemini(config, messages, { systemPrompt, signal }) {
 }
 
 /* ---------- OpenAI 兼容 ---------- */
+function openaiContent(message) {
+  const attachments = message.attachments || [];
+  let text = message.content || '';
+  const images = [];
+
+  for (const attachment of attachments) {
+    if (!attachment) continue;
+    if (attachment.kind === 'image' && attachment.dataUrl) {
+      images.push(attachment);
+    } else if (typeof attachment.text === 'string' && attachment.text) {
+      text += `\n\n文件「${attachment.name}」的内容：\n${attachment.text}`;
+    } else if (attachment.mime === 'application/pdf') {
+      text += `\n\n（附件「${attachment.name}」为 PDF，当前接口不支持读取，已忽略）`;
+    }
+  }
+
+  if (!images.length) return text;
+  return [
+    { type: 'text', text: text || '请查看附件。' },
+    ...images.map((image) => ({
+      type: 'image_url',
+      image_url: { url: image.dataUrl },
+    })),
+  ];
+}
+
 async function* streamOpenAI(config, messages, { systemPrompt, signal }) {
   const base = normalizeBase(config.baseUrl, OPENAI_DEFAULT_BASE);
   const url = /\/chat\/completions\/?$/.test(base) ? base : `${base}/chat/completions`;
@@ -174,8 +233,8 @@ async function* streamOpenAI(config, messages, { systemPrompt, signal }) {
     payloadMessages.push({ role: 'system', content: systemPrompt.trim() });
   }
   for (const message of messages) {
-    if (!message.content) continue;
-    payloadMessages.push({ role: message.role, content: message.content });
+    if (!message.content && !(message.attachments || []).length) continue;
+    payloadMessages.push({ role: message.role, content: openaiContent(message) });
   }
 
   const body = {

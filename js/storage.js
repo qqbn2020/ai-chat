@@ -1,4 +1,4 @@
-/* 本地数据层：所有数据保存在 localStorage，键名统一以 ai-chat.v1 开头 */
+/* 本地数据层：对话/配置存 localStorage，图片与文件存 IndexedDB */
 const NS = 'ai-chat.v1';
 const KEYS = {
   settings: `${NS}.settings`,
@@ -6,6 +6,8 @@ const KEYS = {
   convIndex: `${NS}.conversations`,
   conv: (id) => `${NS}.conv.${id}`,
 };
+const DB_NAME = 'ai-chat-db';
+const DB_STORE = 'attachments';
 
 export function uid() {
   if (globalThis.crypto?.randomUUID) return crypto.randomUUID();
@@ -34,7 +36,7 @@ function write(key, value) {
 /* ---------- 设置 ---------- */
 export function defaultSettings() {
   return {
-    theme: 'dark',
+    theme: 'light',
     systemPrompt: '',
     sendMode: 'enter',
     activeModelId: null,
@@ -45,7 +47,7 @@ export function defaultSettings() {
 export function loadSettings() {
   const raw = read(KEYS.settings, {}) || {};
   const s = { ...defaultSettings(), ...raw };
-  if (s.theme !== 'light' && s.theme !== 'dark') s.theme = 'dark';
+  if (s.theme !== 'light' && s.theme !== 'dark') s.theme = 'light';
   if (s.sendMode !== 'enter' && s.sendMode !== 'ctrl') s.sendMode = 'enter';
   if (typeof s.systemPrompt !== 'string') s.systemPrompt = '';
   return s;
@@ -156,11 +158,82 @@ export function clearAll() {
   }
 }
 
+/* ---------- 附件（IndexedDB） ---------- */
+let dbPromise = null;
+
+function openDb() {
+  if (dbPromise) return dbPromise;
+  dbPromise = new Promise((resolve, reject) => {
+    if (!('indexedDB' in globalThis)) {
+      reject(new Error('当前浏览器不支持 IndexedDB'));
+      return;
+    }
+    const request = indexedDB.open(DB_NAME, 1);
+    request.onupgradeneeded = () => {
+      const db = request.result;
+      if (!db.objectStoreNames.contains(DB_STORE)) {
+        db.createObjectStore(DB_STORE, { keyPath: 'id' });
+      }
+    };
+    request.onsuccess = () => resolve(request.result);
+    request.onerror = () => reject(request.error || new Error('IndexedDB 打开失败'));
+  });
+  return dbPromise;
+}
+
+async function withStore(mode, run) {
+  const db = await openDb();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(DB_STORE, mode);
+    const store = tx.objectStore(DB_STORE);
+    let result;
+    const request = run(store);
+    if (request) request.onsuccess = () => { result = request.result; };
+    tx.oncomplete = () => resolve(result);
+    tx.onerror = () => reject(tx.error || new Error('IndexedDB 操作失败'));
+    tx.onabort = () => reject(tx.error || new Error('IndexedDB 操作中止'));
+  });
+}
+
+export function saveAttachment(attachment) {
+  return withStore('readwrite', (store) => store.put(attachment));
+}
+
+export function getAttachment(id) {
+  return withStore('readonly', (store) => store.get(id));
+}
+
+export async function deleteAttachments(ids) {
+  if (!Array.isArray(ids) || !ids.length) return;
+  await withStore('readwrite', (store) => {
+    ids.forEach((id) => store.delete(id));
+  });
+}
+
+export async function listAttachments() {
+  const all = await withStore('readonly', (store) => store.getAll());
+  return Array.isArray(all) ? all : [];
+}
+
+export async function clearAttachments() {
+  try {
+    await withStore('readwrite', (store) => store.clear());
+  } catch {
+    /* 忽略 */
+  }
+}
+
 /* ---------- 导入 / 导出 ---------- */
-export function exportAll() {
+export async function exportAll() {
+  let attachments = [];
+  try {
+    attachments = await listAttachments();
+  } catch {
+    attachments = [];
+  }
   return {
     app: 'ai-chat',
-    version: 1,
+    version: 2,
     exportedAt: new Date().toISOString(),
     settings: loadSettings(),
     models: loadModels(),
@@ -168,13 +241,15 @@ export function exportAll() {
       ...c,
       messages: getMessages(c.id),
     })),
+    attachments,
   };
 }
 
-export function importAll(data) {
+export async function importAll(data) {
   if (!data || typeof data !== 'object') throw new Error('备份文件格式不正确');
   const models = Array.isArray(data.models) ? data.models : [];
   const conversations = Array.isArray(data.conversations) ? data.conversations : [];
+  const attachments = Array.isArray(data.attachments) ? data.attachments : [];
 
   clearAll();
   const settings = { ...defaultSettings(), ...(data.settings || {}) };
@@ -195,6 +270,22 @@ export function importAll(data) {
     write(KEYS.conv(id), c.messages);
   }
   saveConversations(index.sort((a, b) => b.updatedAt - a.updatedAt));
+
+  try {
+    const db = await openDb();
+    await new Promise((resolve, reject) => {
+      const tx = db.transaction(DB_STORE, 'readwrite');
+      const store = tx.objectStore(DB_STORE);
+      store.clear();
+      for (const att of attachments) {
+        if (att && att.id) store.put(att);
+      }
+      tx.oncomplete = resolve;
+      tx.onerror = () => reject(tx.error);
+    });
+  } catch {
+    /* 附件恢复失败时保留对话文本 */
+  }
 
   return { models, conversations: index.length, settings };
 }

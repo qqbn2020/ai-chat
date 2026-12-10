@@ -5,6 +5,35 @@ import { streamChat } from './providers.js';
 const $ = (selector, root = document) => root.querySelector(selector);
 const $$ = (selector, root = document) => Array.from(root.querySelectorAll(selector));
 
+const MAX_FILE_SIZE = 10 * 1024 * 1024;
+const MAX_TEXT_SIZE = 200 * 1024;
+const MAX_TOTAL_SIZE = 20 * 1024 * 1024;
+
+const TEXT_EXTENSIONS = new Set([
+  'txt', 'md', 'markdown', 'csv', 'json', 'js', 'mjs', 'ts', 'jsx', 'tsx',
+  'html', 'htm', 'css', 'py', 'java', 'c', 'cpp', 'h', 'hpp', 'go', 'rs',
+  'sql', 'yaml', 'yml', 'xml', 'log', 'sh', 'bash', 'ini', 'conf', 'env',
+]);
+const TEXT_MIMES = new Set([
+  'text/plain', 'text/markdown', 'text/csv', 'text/html', 'text/css',
+  'application/json', 'application/xml', 'application/javascript',
+]);
+
+const ICON_PATHS = {
+  send: '<path d="M12 19V5"/><path d="M5 12l7-7 7 7"/>',
+  stop: '<rect x="6" y="6" width="12" height="12" rx="2.5" fill="currentColor" stroke="none"/>',
+  copy: '<rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/>',
+  regen: '<path d="M21 12a9 9 0 1 1-2.64-6.36"/><path d="M21 3v6h-6"/>',
+  trash: '<path d="M3 6h18"/><path d="M8 6V4h8v2"/><path d="M19 6l-1 14H6L5 6"/>',
+  spark: '<path d="M12 2l2.4 7.6L22 12l-7.6 2.4L12 22l-2.4-7.6L2 12l7.6-2.4z" fill="currentColor" stroke="none"/>',
+  sun: '<circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/>',
+  moon: '<path d="M21 12.8A9 9 0 1 1 11.2 3 7 7 0 0 0 21 12.8z"/>',
+};
+
+function icon(name, size = 16) {
+  return `<svg viewBox="0 0 24 24" width="${size}" height="${size}" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${ICON_PATHS[name] || ''}</svg>`;
+}
+
 const PRESETS = [
   {
     id: 'gemini-flash',
@@ -64,6 +93,8 @@ const state = {
   streaming: false,
   controller: null,
   editingModelId: null,
+  pending: [],
+  attachmentCache: new Map(),
 };
 
 const chatScroll = $('#chatScroll');
@@ -87,23 +118,29 @@ function init() {
     $('#chatTitle').textContent = lastMeta.title || '对话';
   }
 
-  updateInputPlaceholder();
   renderMessages();
   updateSendState();
   autoGrow();
 }
 
 function bindEvents() {
-  $('#sendBtn').addEventListener('click', sendMessage);
-  $('#stopBtn').addEventListener('click', stopStreaming);
+  $('#sendBtn').addEventListener('click', () => {
+    if (state.streaming) {
+      stopStreaming();
+      return;
+    }
+    sendMessage();
+  });
+
   $('#input').addEventListener('input', () => {
     autoGrow();
     updateSendState();
   });
   $('#input').addEventListener('keydown', handleInputKeydown);
+  $('#input').addEventListener('paste', handlePasteFiles);
 
   $('#newChatBtn').addEventListener('click', newChat);
-  $('#welcomeNewBtn').addEventListener('click', newChat);
+  $('#welcomeNewBtn')?.addEventListener('click', newChat);
   $('#settingsBtn').addEventListener('click', () => openSettings());
   $('#welcomeSettingsBtn').addEventListener('click', () => openSettings('models'));
   $('#themeBtn').addEventListener('click', toggleTheme);
@@ -120,14 +157,53 @@ function bindEvents() {
   $('#convList').addEventListener('click', handleConversationClick);
   $('#convList').addEventListener('dblclick', handleConversationRename);
 
+  // 附件
+  $('#attachBtn').addEventListener('click', () => $('#fileInput').click());
+  $('#fileInput').addEventListener('change', (event) => {
+    handleFiles(event.target.files);
+    event.target.value = '';
+  });
+
+  const composer = $('#composerBox');
+  composer.addEventListener('dragover', (event) => {
+    if (Array.from(event.dataTransfer?.types || []).includes('Files')) {
+      event.preventDefault();
+      composer.classList.add('dragging');
+    }
+  });
+  composer.addEventListener('dragleave', (event) => {
+    if (!composer.contains(event.relatedTarget)) composer.classList.remove('dragging');
+  });
+  composer.addEventListener('drop', (event) => {
+    event.preventDefault();
+    composer.classList.remove('dragging');
+    if (event.dataTransfer?.files?.length) handleFiles(event.dataTransfer.files);
+  });
+
+  // 欢迎页建议
+  $('#suggestions').addEventListener('click', (event) => {
+    const btn = event.target.closest('.suggestion');
+    if (!btn) return;
+    $('#input').value = btn.dataset.prompt || '';
+    autoGrow();
+    updateSendState();
+    $('#input').focus();
+  });
+
   // 设置弹窗
   $$('[data-close]').forEach((el) => el.addEventListener('click', closeSettings));
-  document.addEventListener('keydown', (event) => {
-    if (event.key === 'Escape' && !$('#settingsModal').hidden) closeSettings();
-  });
   $$('.tab').forEach((tab) => {
     tab.addEventListener('click', () => switchTab(tab.dataset.tab));
   });
+  document.addEventListener('keydown', (event) => {
+    if (event.key !== 'Escape') return;
+    if (!$('#lightbox').hidden) {
+      closeLightbox();
+      return;
+    }
+    if (!$('#settingsModal').hidden) closeSettings();
+  });
+
   $('#addModelBtn').addEventListener('click', () => openModelForm());
   $('#modelList').addEventListener('click', handleModelListClick);
   $('#modelForm').addEventListener('submit', saveModelForm);
@@ -149,10 +225,9 @@ function bindEvents() {
   $('#sendMode').addEventListener('change', (event) => {
     state.settings.sendMode = event.target.value;
     store.saveSettings(state.settings);
-    updateInputPlaceholder();
   });
   $('#themeSelect').addEventListener('change', (event) => {
-    state.settings.theme = event.target.value === 'light' ? 'light' : 'dark';
+    state.settings.theme = event.target.value === 'dark' ? 'dark' : 'light';
     store.saveSettings(state.settings);
     applyTheme();
   });
@@ -162,6 +237,9 @@ function bindEvents() {
   $('#clearBtn').addEventListener('click', clearData);
 
   $('#messages').addEventListener('click', handleMessageClick);
+
+  $$('[data-lightbox-close]').forEach((el) => el.addEventListener('click', closeLightbox));
+
   chatScroll.addEventListener('scroll', () => {
     stickToBottom = isNearBottom();
   });
@@ -175,10 +253,10 @@ function bindEvents() {
 /* ============ 主题 / 侧栏 ============ */
 
 function applyTheme() {
-  const theme = state.settings.theme === 'light' ? 'light' : 'dark';
+  const theme = state.settings.theme === 'dark' ? 'dark' : 'light';
   document.documentElement.dataset.theme = theme;
   document.documentElement.style.colorScheme = theme;
-  $('#themeIcon').textContent = theme === 'dark' ? '◐' : '☀';
+  $('#themeIcon').innerHTML = icon(theme === 'dark' ? 'sun' : 'moon', 16);
   $('#themeSelect').value = theme;
 }
 
@@ -188,13 +266,8 @@ function toggleTheme() {
   applyTheme();
 }
 
-function openSidebar() {
-  document.body.classList.add('sidebar-open');
-}
-
-function closeSidebar() {
-  document.body.classList.remove('sidebar-open');
-}
+function openSidebar() { document.body.classList.add('sidebar-open'); }
+function closeSidebar() { document.body.classList.remove('sidebar-open'); }
 
 /* ============ 模型 ============ */
 
@@ -471,9 +544,21 @@ function switchTab(name) {
 function fillGeneralSettings() {
   $('#systemPrompt').value = state.settings.systemPrompt;
   $('#sendMode').value = state.settings.sendMode;
+  $('#themeSelect').value = state.settings.theme;
 }
 
 /* ============ 对话列表 ============ */
+
+function convGroupLabel(timestamp) {
+  const now = new Date();
+  const startOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+  const startOfYesterday = startOfToday - 86400000;
+  const ts = Number(timestamp) || Date.now();
+  if (ts >= startOfToday) return '今天';
+  if (ts >= startOfYesterday) return '昨天';
+  if (ts >= startOfToday - 6 * 86400000) return '7 天内';
+  return '更早';
+}
 
 function renderConvList() {
   const listEl = $('#convList');
@@ -483,12 +568,22 @@ function renderConvList() {
   if (!conversations.length) {
     const empty = document.createElement('div');
     empty.className = 'conv-empty';
-    empty.textContent = '暂无对话';
+    empty.textContent = '还没有对话记录';
     listEl.appendChild(empty);
     return;
   }
 
+  let currentLabel = '';
   for (const conv of conversations) {
+    const label = convGroupLabel(conv.updatedAt || conv.createdAt);
+    if (label !== currentLabel) {
+      currentLabel = label;
+      const labelEl = document.createElement('div');
+      labelEl.className = 'conv-group-label';
+      labelEl.textContent = label;
+      listEl.appendChild(labelEl);
+    }
+
     const item = document.createElement('div');
     item.className = 'conv-item' + (conv.id === state.currentConvId ? ' active' : '');
     item.dataset.id = conv.id;
@@ -502,7 +597,8 @@ function renderConvList() {
     del.type = 'button';
     del.className = 'conv-del';
     del.title = '删除对话';
-    del.textContent = '✕';
+    del.setAttribute('aria-label', '删除对话');
+    del.innerHTML = icon('trash', 13);
 
     item.append(title, del);
     listEl.appendChild(item);
@@ -559,6 +655,16 @@ function deleteConversation(id) {
   }
   if (!confirm('确定删除这个对话？删除后无法恢复。')) return;
 
+  const messages = store.getMessages(id);
+  const attachmentIds = [];
+  for (const message of messages) {
+    for (const attachment of message.attachments || []) attachmentIds.push(attachment.id);
+  }
+  if (attachmentIds.length) {
+    store.deleteAttachments(attachmentIds).catch(() => {});
+    attachmentIds.forEach((attId) => state.attachmentCache.delete(attId));
+  }
+
   store.deleteConversation(id);
   if (state.currentConvId === id) {
     state.currentConvId = null;
@@ -606,28 +712,40 @@ function createMessageEl(message) {
   el.className = `msg ${message.role}`;
   el.dataset.id = message.id;
 
-  const avatar = document.createElement('div');
-  avatar.className = 'avatar';
-  avatar.textContent = message.role === 'user' ? '你' : 'AI';
-
   const main = document.createElement('div');
   main.className = 'msg-main';
 
-  const meta = document.createElement('div');
-  meta.className = 'msg-meta';
-  meta.textContent = message.modelName || 'AI';
+  if (message.role === 'user') {
+    if ((message.attachments || []).length) {
+      const attachments = document.createElement('div');
+      attachments.className = 'msg-attachments';
+      main.appendChild(attachments);
+      renderMessageAttachments(attachments, message.attachments);
+    }
+    if (message.content) {
+      const content = document.createElement('div');
+      content.className = 'msg-content';
+      content.textContent = message.content;
+      main.appendChild(content);
+    }
+    main.appendChild(createMessageActions(message));
+    el.appendChild(main);
+    return el;
+  }
+
+  const avatar = document.createElement('div');
+  avatar.className = 'avatar';
+  avatar.innerHTML = icon('spark', 15);
+  el.appendChild(avatar);
+
+  if (message.reasoning) {
+    main.appendChild(createReasoningEl(message.reasoning));
+  }
 
   const content = document.createElement('div');
   content.className = 'msg-content md';
-  if (message.role === 'assistant') content.innerHTML = renderMarkdown(message.content || '');
-  else content.textContent = message.content || '';
-
-  if (message.role === 'assistant') main.append(meta, content);
-  else main.appendChild(content);
-
-  if (message.reasoning) {
-    main.insertBefore(createReasoningEl(message.reasoning), content);
-  }
+  content.innerHTML = renderMarkdown(message.content || '');
+  main.appendChild(content);
 
   const error = document.createElement('div');
   error.className = 'msg-error';
@@ -640,7 +758,7 @@ function createMessageEl(message) {
   note.textContent = message.stopped ? '已停止生成' : '';
 
   main.append(error, note, createMessageActions(message));
-  el.append(avatar, main);
+  el.appendChild(main);
   return el;
 }
 
@@ -665,16 +783,21 @@ function createMessageActions(message) {
 
   const copyBtn = document.createElement('button');
   copyBtn.type = 'button';
+  copyBtn.className = 'action-btn';
   copyBtn.dataset.action = 'copy';
-  copyBtn.textContent = '复制';
+  copyBtn.title = '复制';
+  copyBtn.setAttribute('aria-label', '复制');
+  copyBtn.innerHTML = icon('copy', 15);
   actions.appendChild(copyBtn);
 
   if (message.role === 'assistant') {
     const regenBtn = document.createElement('button');
     regenBtn.type = 'button';
+    regenBtn.className = 'action-btn regen-btn';
     regenBtn.dataset.action = 'regen';
-    regenBtn.className = 'regen-btn';
-    regenBtn.textContent = '重新生成';
+    regenBtn.title = '重新生成';
+    regenBtn.setAttribute('aria-label', '重新生成');
+    regenBtn.innerHTML = icon('regen', 15);
     const isLast = state.messages[state.messages.length - 1]?.id === message.id;
     regenBtn.hidden = !isLast;
     actions.appendChild(regenBtn);
@@ -687,13 +810,6 @@ function getMessageEl(id) {
   return $$('#messages .msg').find((el) => el.dataset.id === id) || null;
 }
 
-function persistMessages() {
-  if (!state.currentConvId) return true;
-  const ok = store.saveMessages(state.currentConvId, state.messages);
-  if (!ok) toast('保存失败：浏览器存储空间不足');
-  return ok;
-}
-
 function refreshRegenButtons() {
   const lastId = state.messages[state.messages.length - 1]?.id;
   $$('#messages .regen-btn').forEach((btn) => {
@@ -702,17 +818,57 @@ function refreshRegenButtons() {
   });
 }
 
-function updateWelcome() {
-  const welcome = $('#welcome');
-  const empty = state.messages.length === 0;
-  welcome.hidden = !empty;
-  if (!empty) return;
+async function renderMessageAttachments(container, attachments) {
+  for (const meta of attachments) {
+    if (meta.kind === 'image') {
+      const box = document.createElement('div');
+      box.className = 'att-image';
+      const img = document.createElement('img');
+      img.alt = meta.name || '图片';
+      img.loading = 'lazy';
+      box.appendChild(img);
+      container.appendChild(box);
 
-  const model = getActiveModel();
-  $('#welcomeTips').textContent = model
-    ? `当前模型：${model.name} · 对话保存在浏览器本地`
-    : '还没有配置模型，先添加一个模型即可开始。';
-  $('#welcomeSettingsBtn').textContent = state.models.length ? '管理模型' : '配置模型';
+      const full = await getAttachmentData(meta);
+      if (full?.dataUrl) {
+        img.src = full.dataUrl;
+        img.addEventListener('click', () => openLightbox(full.dataUrl, meta.name));
+      } else {
+        box.classList.add('missing');
+        box.textContent = '图片不可用';
+      }
+    } else {
+      const card = document.createElement('button');
+      card.type = 'button';
+      card.className = 'att-file';
+
+      const badge = document.createElement('span');
+      badge.className = 'att-ext';
+      badge.textContent = extOf(meta.name);
+
+      const info = document.createElement('span');
+      info.className = 'att-meta';
+      const name = document.createElement('span');
+      name.className = 'att-name';
+      name.textContent = meta.name || '文件';
+      const size = document.createElement('span');
+      size.className = 'att-size';
+      size.textContent = formatSize(meta.size);
+      info.append(name, size);
+
+      card.append(badge, info);
+      card.title = '下载附件';
+      card.addEventListener('click', () => downloadAttachment(meta));
+      container.appendChild(card);
+    }
+  }
+}
+
+function updateWelcome() {
+  const empty = state.messages.length === 0;
+  $('#welcome').hidden = !empty;
+  if (!empty) return;
+  $('#welcomeSettingsBtn').hidden = state.models.length > 0;
 }
 
 function handleMessageClick(event) {
@@ -759,13 +915,260 @@ async function copyText(text) {
   }
 }
 
+/* ============ 附件处理 ============ */
+
+function extOf(name) {
+  const parts = String(name || '').split('.');
+  if (parts.length < 2) return 'FILE';
+  const ext = parts.pop().toLowerCase();
+  return /^[a-z0-9]{1,5}$/.test(ext) ? ext.toUpperCase() : 'FILE';
+}
+
+function formatSize(bytes) {
+  const size = Number(bytes) || 0;
+  if (size < 1024) return `${size} B`;
+  if (size < 1024 * 1024) return `${(size / 1024).toFixed(1)} KB`;
+  return `${(size / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+function dataUrlSize(dataUrl) {
+  const comma = String(dataUrl || '').indexOf(',');
+  if (comma < 0) return 0;
+  return Math.round((dataUrl.length - comma - 1) * 0.75);
+}
+
+function readAsDataURL(file) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result || ''));
+    reader.onerror = () => reject(new Error('读取文件失败'));
+    reader.readAsDataURL(file);
+  });
+}
+
+async function prepareImage(file) {
+  const fallback = async () => ({ dataUrl: await readAsDataURL(file), mime: file.type || 'image/jpeg' });
+  if (typeof createImageBitmap !== 'function') return fallback();
+  const bitmap = await createImageBitmap(file).catch(() => null);
+  if (!bitmap) return fallback();
+
+  const maxSide = 1600;
+  const scale = Math.min(1, maxSide / Math.max(bitmap.width, bitmap.height));
+  const needsShrink = scale < 1 || file.size > 2 * 1024 * 1024;
+  if (!needsShrink) {
+    bitmap.close?.();
+    return fallback();
+  }
+
+  const canvas = document.createElement('canvas');
+  canvas.width = Math.max(1, Math.round(bitmap.width * scale));
+  canvas.height = Math.max(1, Math.round(bitmap.height * scale));
+  const ctx = canvas.getContext('2d');
+  ctx.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
+  bitmap.close?.();
+
+  const mime = file.type === 'image/png' ? 'image/png' : 'image/jpeg';
+  return { dataUrl: canvas.toDataURL(mime, 0.85), mime };
+}
+
+async function fileToAttachment(file) {
+  if (file.size > MAX_FILE_SIZE) {
+    throw new Error(`「${file.name}」超过 10MB，无法上传`);
+  }
+
+  const ext = String(file.name || '').split('.').pop().toLowerCase();
+  const mime = String(file.type || '').toLowerCase();
+
+  if (mime.startsWith('image/')) {
+    const prepared = await prepareImage(file);
+    return {
+      id: store.uid(),
+      name: file.name || '图片',
+      mime: prepared.mime,
+      size: dataUrlSize(prepared.dataUrl),
+      kind: 'image',
+      dataUrl: prepared.dataUrl,
+      text: '',
+      createdAt: Date.now(),
+    };
+  }
+
+  if (mime === 'application/pdf' || ext === 'pdf') {
+    const dataUrl = await readAsDataURL(file);
+    return {
+      id: store.uid(),
+      name: file.name,
+      mime: 'application/pdf',
+      size: file.size,
+      kind: 'file',
+      dataUrl,
+      text: '',
+      createdAt: Date.now(),
+    };
+  }
+
+  if (TEXT_MIMES.has(mime) || TEXT_EXTENSIONS.has(ext) || mime.startsWith('text/')) {
+    if (file.size > MAX_TEXT_SIZE) {
+      throw new Error(`文本文件「${file.name}」超过 200KB，无法上传`);
+    }
+    const text = await file.text();
+    return {
+      id: store.uid(),
+      name: file.name,
+      mime: 'text/plain',
+      size: file.size,
+      kind: 'file',
+      dataUrl: '',
+      text,
+      createdAt: Date.now(),
+    };
+  }
+
+  throw new Error(`不支持的文件类型：「${file.name}」（支持图片、PDF、文本文件）`);
+}
+
+async function handleFiles(fileList) {
+  const files = Array.from(fileList || []);
+  if (!files.length) return;
+
+  let total = state.pending.reduce((sum, att) => sum + (att.size || 0), 0);
+
+  for (const file of files) {
+    try {
+      const attachment = await fileToAttachment(file);
+      if (total + attachment.size > MAX_TOTAL_SIZE) {
+        toast('单条消息的附件总大小不能超过 20MB');
+        break;
+      }
+      total += attachment.size;
+      state.pending.push(attachment);
+    } catch (err) {
+      toast(err.message || '文件读取失败');
+    }
+  }
+
+  renderPendingFiles();
+  updateSendState();
+}
+
+function renderPendingFiles() {
+  const wrap = $('#pendingFiles');
+  wrap.innerHTML = '';
+  wrap.hidden = state.pending.length === 0;
+
+  for (const att of state.pending) {
+    const item = document.createElement('div');
+    item.className = `pending-item ${att.kind === 'image' ? 'image' : 'file'}`;
+
+    if (att.kind === 'image') {
+      const img = document.createElement('img');
+      img.src = att.dataUrl;
+      img.alt = att.name;
+      item.appendChild(img);
+    } else {
+      const badge = document.createElement('span');
+      badge.className = 'att-ext';
+      badge.textContent = extOf(att.name);
+
+      const info = document.createElement('span');
+      info.className = 'pending-info';
+      const name = document.createElement('span');
+      name.className = 'pending-name';
+      name.textContent = att.name;
+      const size = document.createElement('span');
+      size.className = 'pending-size';
+      size.textContent = formatSize(att.size);
+      info.append(name, size);
+
+      item.append(badge, info);
+    }
+
+    const remove = document.createElement('button');
+    remove.type = 'button';
+    remove.className = 'pending-remove';
+    remove.title = '移除附件';
+    remove.setAttribute('aria-label', '移除附件');
+    remove.textContent = '✕';
+    remove.addEventListener('click', () => {
+      state.pending = state.pending.filter((entry) => entry.id !== att.id);
+      renderPendingFiles();
+      updateSendState();
+    });
+
+    item.appendChild(remove);
+    wrap.appendChild(item);
+  }
+}
+
+function handlePasteFiles(event) {
+  const items = event.clipboardData?.items || [];
+  const files = [];
+  for (const item of items) {
+    if (item.kind === 'file') {
+      const file = item.getAsFile();
+      if (file) files.push(file);
+    }
+  }
+  if (files.length) {
+    event.preventDefault();
+    handleFiles(files);
+  }
+}
+
+async function getAttachmentData(meta) {
+  if (!meta?.id) return null;
+  if (state.attachmentCache.has(meta.id)) return state.attachmentCache.get(meta.id);
+  try {
+    const full = await store.getAttachment(meta.id);
+    if (full) state.attachmentCache.set(meta.id, full);
+    return full || null;
+  } catch {
+    return null;
+  }
+}
+
+async function downloadAttachment(meta) {
+  const full = await getAttachmentData(meta);
+  let href = full?.dataUrl || '';
+  let revoke = false;
+
+  if (!href && typeof full?.text === 'string') {
+    href = URL.createObjectURL(new Blob([full.text], { type: `${full.mime || 'text/plain'};charset=utf-8` }));
+    revoke = true;
+  }
+  if (!href) {
+    toast('附件已不可用');
+    return;
+  }
+
+  const link = document.createElement('a');
+  link.href = href;
+  link.download = meta.name || 'attachment';
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+  if (revoke) setTimeout(() => URL.revokeObjectURL(href), 1000);
+}
+
+function openLightbox(src, caption) {
+  if (!src) return;
+  $('#lightboxImg').src = src;
+  $('#lightboxCaption').textContent = caption || '';
+  $('#lightbox').hidden = false;
+}
+
+function closeLightbox() {
+  $('#lightbox').hidden = true;
+  $('#lightboxImg').removeAttribute('src');
+}
+
 /* ============ 发送与流式回复 ============ */
 
 function handleInputKeydown(event) {
   if (event.isComposing || event.keyCode === 229) return;
+  if (state.streaming) return;
   const enterSends = state.settings.sendMode === 'enter';
-  const enter = event.key === 'Enter';
-  if (!enter) return;
+  if (event.key !== 'Enter') return;
 
   const modifier = event.ctrlKey || event.metaKey;
   if (enterSends && !event.shiftKey && !modifier) {
@@ -777,12 +1180,30 @@ function handleInputKeydown(event) {
   }
 }
 
+function validateAttachments(model, attachments) {
+  if (!attachments.length) return true;
+  const total = attachments.reduce((sum, att) => sum + (att.size || 0), 0);
+  if (total > MAX_TOTAL_SIZE) {
+    toast('单条消息的附件总大小不能超过 20MB');
+    return false;
+  }
+  if (model.provider !== 'gemini') {
+    const unsupported = attachments.find((att) => att.kind === 'file' && !att.text);
+    if (unsupported) {
+      toast(`当前模型不支持「${unsupported.name}」，PDF 请改用 Gemini 模型`);
+      return false;
+    }
+  }
+  return true;
+}
+
 async function sendMessage() {
   if (state.streaming) return;
 
   const input = $('#input');
   const text = input.value.trim();
-  if (!text) return;
+  const pending = state.pending.slice();
+  if (!text && !pending.length) return;
 
   const model = getActiveModel();
   if (!model) {
@@ -790,6 +1211,7 @@ async function sendMessage() {
     openSettings('models');
     return;
   }
+  if (!validateAttachments(model, pending)) return;
 
   if (!state.currentConvId) {
     const conv = store.createConversation();
@@ -802,20 +1224,38 @@ async function sendMessage() {
 
   const meta = store.getConversationMeta(state.currentConvId);
   if (meta && (!meta.title || meta.title === '新对话')) {
-    const title = text.replace(/\s+/g, ' ').slice(0, 28);
+    const titleSource = text || pending[0]?.name || '新对话';
+    const title = titleSource.replace(/\s+/g, ' ').slice(0, 28);
     store.updateConversationTitle(state.currentConvId, title);
     $('#chatTitle').textContent = title;
   }
 
+  let attachmentSaveFailed = false;
+  for (const attachment of pending) {
+    state.attachmentCache.set(attachment.id, attachment);
+    try {
+      await store.saveAttachment(attachment);
+    } catch (err) {
+      console.error('附件保存失败', err);
+      attachmentSaveFailed = true;
+    }
+  }
+  if (attachmentSaveFailed) toast('附件保存失败，刷新页面后可能丢失');
+
+  const metas = pending.map(({ id, name, mime, size, kind }) => ({ id, name, mime, size, kind }));
   const userMessage = {
     id: store.uid(),
     role: 'user',
     content: text,
+    attachments: metas,
     createdAt: Date.now(),
   };
+
   state.messages.push(userMessage);
   $('#messages').appendChild(createMessageEl(userMessage));
 
+  state.pending = [];
+  renderPendingFiles();
   input.value = '';
   autoGrow(input);
   updateSendState();
@@ -826,11 +1266,27 @@ async function sendMessage() {
   scrollToBottom(true);
   stickToBottom = true;
 
-  const history = state.messages
-    .filter((message) => message.content && !message.error)
-    .map((message) => ({ role: message.role, content: message.content }));
-
+  const history = await buildHistory(state.messages);
   await runAssistantReply(history, model);
+}
+
+async function buildHistory(messages) {
+  const history = [];
+  for (const message of messages) {
+    if (message.error) continue;
+    const attachments = [];
+    for (const meta of message.attachments || []) {
+      const full = await getAttachmentData(meta);
+      if (full) attachments.push(full);
+    }
+    if (!message.content && !attachments.length) continue;
+    history.push({
+      role: message.role,
+      content: message.content || '',
+      attachments,
+    });
+  }
+  return history;
 }
 
 async function runAssistantReply(history, model) {
@@ -936,11 +1392,7 @@ async function regenerate() {
   }
   if (!state.currentConvId) return;
 
-  const history = state.messages
-    .slice(0, -1)
-    .filter((message) => message.content && !message.error)
-    .map((message) => ({ role: message.role, content: message.content }));
-
+  const history = await buildHistory(state.messages.slice(0, -1));
   state.messages.pop();
   getMessageEl(last.id)?.remove();
   persistMessages();
@@ -958,20 +1410,39 @@ function friendlyError(err) {
 /* ============ 输入框 ============ */
 
 function updateSendState() {
-  const hasText = $('#input').value.trim().length > 0;
-  $('#sendBtn').disabled = state.streaming || !hasText;
-  $('#stopBtn').hidden = !state.streaming;
+  const btn = $('#sendBtn');
+
+  if (state.streaming) {
+    btn.disabled = false;
+    btn.classList.add('stopping');
+    btn.innerHTML = icon('stop', 18);
+    btn.title = '停止生成';
+    btn.setAttribute('aria-label', '停止生成');
+    return;
+  }
+
+  const hasPayload = $('#input').value.trim().length > 0 || state.pending.length > 0;
+  btn.disabled = !hasPayload;
+  btn.classList.remove('stopping');
+  btn.innerHTML = icon('send', 18);
+  btn.title = '发送';
+  btn.setAttribute('aria-label', '发送');
 }
 
-function updateInputPlaceholder() {
-  $('#input').placeholder = state.settings.sendMode === 'enter'
-    ? '输入消息，Enter 发送，Shift + Enter 换行'
-    : '输入消息，Ctrl + Enter 发送，Enter 换行';
+function updateComposerHint() {
+  const hint = $('#composerHint');
+  if (!getActiveModel()) {
+    hint.textContent = '尚未配置模型 · 点击左下角「设置」添加 Gemini 或 OpenAI 兼容模型';
+    hint.classList.add('warn');
+  } else {
+    hint.textContent = '内容由 AI 生成，请仔细甄别';
+    hint.classList.remove('warn');
+  }
 }
 
 function autoGrow(el = $('#input')) {
   el.style.height = 'auto';
-  el.style.height = `${Math.min(el.scrollHeight, 200)}px`;
+  el.style.height = `${Math.min(el.scrollHeight, 180)}px`;
 }
 
 function isNearBottom() {
@@ -982,19 +1453,14 @@ function scrollToBottom(force = false) {
   if (force || stickToBottom) chatScroll.scrollTop = chatScroll.scrollHeight;
 }
 
-/* ============ 通用提示 ============ */
-
-function updateComposerHint() {
-  const hint = $('#composerHint');
-  const model = getActiveModel();
-  if (!model) {
-    hint.textContent = '尚未配置模型 · 点击左下角「设置」添加 Gemini 或 OpenAI 兼容模型';
-    hint.classList.add('warn');
-  } else {
-    hint.textContent = `当前模型：${model.name} · 对话仅保存在浏览器本地`;
-    hint.classList.remove('warn');
-  }
+function persistMessages() {
+  if (!state.currentConvId) return true;
+  const ok = store.saveMessages(state.currentConvId, state.messages);
+  if (!ok) toast('保存失败：浏览器存储空间不足');
+  return ok;
 }
+
+/* ============ 通用提示 ============ */
 
 function toast(message) {
   const el = $('#toast');
@@ -1012,19 +1478,23 @@ function toast(message) {
 
 /* ============ 数据导入导出 ============ */
 
-function exportData() {
-  const data = store.exportAll();
-  const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
-  const url = URL.createObjectURL(blob);
-  const link = document.createElement('a');
-  const stamp = new Date().toISOString().slice(0, 16).replace(/[-:T]/g, '');
-  link.href = url;
-  link.download = `ai-chat-backup-${stamp}.json`;
-  document.body.appendChild(link);
-  link.click();
-  link.remove();
-  setTimeout(() => URL.revokeObjectURL(url), 1000);
-  toast('已导出备份');
+async function exportData() {
+  try {
+    const data = await store.exportAll();
+    const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    const stamp = new Date().toISOString().slice(0, 16).replace(/[-:T]/g, '');
+    link.href = url;
+    link.download = `ai-chat-backup-${stamp}.json`;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    toast('已导出备份');
+  } catch (err) {
+    toast(`导出失败：${err.message || '未知错误'}`);
+  }
 }
 
 async function importFile(file) {
@@ -1037,18 +1507,21 @@ async function importFile(file) {
     }
     if (!confirm('导入会覆盖当前所有对话与模型配置，确定继续？')) return;
 
-    store.importAll(data);
+    await store.importAll(data);
     state.settings = store.loadSettings();
     state.models = store.loadModels();
     state.currentConvId = null;
     state.messages = [];
+    state.pending = [];
+    state.attachmentCache.clear();
     applyTheme();
-    updateInputPlaceholder();
     renderModelSelect();
     renderConvList();
     renderMessages();
     renderModelList();
     fillGeneralSettings();
+    renderPendingFiles();
+    updateSendState();
     closeSettings();
     toast('导入完成');
   } catch (err) {
@@ -1058,26 +1531,30 @@ async function importFile(file) {
   }
 }
 
-function clearData() {
+async function clearData() {
   if (state.streaming) {
     toast('正在生成回复，请先停止');
     return;
   }
-  if (!confirm('确定清空全部数据？所有对话、模型配置与密钥都会被删除，且无法恢复。')) return;
+  if (!confirm('确定清空全部数据？所有对话、模型配置、密钥与附件都会被删除，且无法恢复。')) return;
 
+  await store.clearAttachments();
   store.clearAll();
   state.settings = store.defaultSettings();
   state.models = [];
   state.currentConvId = null;
   state.messages = [];
+  state.pending = [];
+  state.attachmentCache.clear();
 
   applyTheme();
-  updateInputPlaceholder();
   renderModelSelect();
   renderConvList();
   renderMessages();
   renderModelList();
   fillGeneralSettings();
+  renderPendingFiles();
+  updateSendState();
   closeSettings();
   toast('已清空全部数据');
 }

@@ -1,12 +1,12 @@
 <!DOCTYPE html>
-<html lang="zh-CN" data-theme="dark">
+<html lang="zh-CN" data-theme="light">
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
-  <meta name="color-scheme" content="dark light" />
-  <meta name="description" content="纯前端 AI 聊天应用：自定义模型，对话数据保存在浏览器本地。" />
+  <meta name="color-scheme" content="light dark" />
+  <meta name="description" content="纯前端 AI 聊天应用：自定义模型、上传图片文件，数据保存在浏览器本地。" />
   <title>AI Chat · 本地聊天</title>
-  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='16' fill='%236c8cff'/%3E%3Cpath d='M18 24h28M18 34h20M18 44h12' stroke='white' stroke-width='5' stroke-linecap='round'/%3E%3C/svg%3E" />
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='16' fill='%234d6bfe'/%3E%3Cpath d='M32 13l4.6 14.4L51 32l-14.4 4.6L32 51l-4.6-14.4L13 32l14.4-4.6z' fill='white'/%3E%3C/svg%3E" />
   <link rel="stylesheet" href="./css/styles.css" />
 </head>
 <body>
@@ -14,24 +14,35 @@
     <aside class="sidebar" id="sidebar">
       <div class="sidebar-head">
         <div class="brand">
-          <span class="brand-logo">✦</span>
-          <span>AI Chat</span>
+          <span class="brand-logo">
+            <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><path d="M12 2l2.4 7.6L22 12l-7.6 2.4L12 22l-2.4-7.6L2 12l7.6-2.4z" fill="currentColor"/></svg>
+          </span>
+          <span class="brand-name">AI Chat</span>
         </div>
-        <button class="icon-btn sidebar-close" id="closeSidebarBtn" title="收起侧栏" aria-label="收起侧栏">✕</button>
+        <button class="icon-btn sidebar-close" id="closeSidebarBtn" title="收起侧栏" aria-label="收起侧栏">
+          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M18 6L6 18M6 6l12 12"/></svg>
+        </button>
       </div>
 
       <button class="new-chat-btn" id="newChatBtn">
-        <span>＋</span> 新对话
+        <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>
+        新对话
       </button>
 
-      <nav class="conv-list" id="convList" aria-label="对话列表"></nav>
+      <div class="conv-scroll">
+        <nav class="conv-list" id="convList" aria-label="对话列表"></nav>
+      </div>
 
       <div class="sidebar-foot">
         <button class="foot-btn" id="settingsBtn">
-          <span class="foot-icon">⚙</span> 设置
+          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M4 21v-7M4 10V3M12 21v-9M12 8V3M20 21v-5M20 12V3"/><path d="M1 14h6M9 8h6M17 16h6"/></svg>
+          设置
         </button>
         <button class="foot-btn" id="themeBtn">
-          <span class="foot-icon" id="themeIcon">◐</span> 主题
+          <span class="foot-icon" id="themeIcon">
+            <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12.8A9 9 0 1 1 11.2 3 7 7 0 0 0 21 12.8z"/></svg>
+          </span>
+          主题
         </button>
       </div>
     </aside>
@@ -39,34 +50,64 @@
 
     <main class="main">
       <header class="topbar">
-        <button class="icon-btn menu-btn" id="menuBtn" title="菜单" aria-label="菜单">☰</button>
+        <button class="icon-btn menu-btn" id="menuBtn" title="菜单" aria-label="菜单">
+          <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M3 6h18M3 12h18M3 18h18"/></svg>
+        </button>
         <div class="topbar-title" id="chatTitle">新对话</div>
-        <select class="model-select" id="modelSelect" aria-label="选择模型"></select>
+        <div class="model-picker">
+          <select class="model-select" id="modelSelect" aria-label="选择模型"></select>
+          <svg class="model-chevron" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 9l6 6 6-6"/></svg>
+        </div>
       </header>
 
       <section class="chat" id="chatScroll">
         <div class="welcome" id="welcome" hidden>
-          <div class="welcome-logo">✦</div>
-          <h1>今天想聊点什么？</h1>
-          <p>对话记录仅保存在当前浏览器。<br />发送的消息会直接请求你配置的模型接口，不经过任何中转服务器。</p>
-          <div class="welcome-actions">
-            <button class="btn primary" id="welcomeSettingsBtn">配置模型</button>
-            <button class="btn" id="welcomeNewBtn">新对话</button>
+          <div class="welcome-logo">
+            <svg viewBox="0 0 24 24" width="28" height="28" aria-hidden="true"><path d="M12 2l2.4 7.6L22 12l-7.6 2.4L12 22l-2.4-7.6L2 12l7.6-2.4z" fill="currentColor"/></svg>
           </div>
-          <div class="welcome-tips" id="welcomeTips"></div>
+          <h1>我是你的 AI 助手，很高兴见到你！</h1>
+          <p>问我任何问题，或上传图片、文件让我帮你阅读和分析。</p>
+          <div class="suggestions" id="suggestions">
+            <button class="suggestion" data-prompt="帮我写一封简洁、专业的商务邮件，主题是：">
+              <span class="suggestion-title">写一封邮件</span>
+              <span class="suggestion-desc">简洁、专业的商务表达</span>
+            </button>
+            <button class="suggestion" data-prompt="用简单易懂的语言解释一下这个概念：">
+              <span class="suggestion-title">解释复杂概念</span>
+              <span class="suggestion-desc">用简单的话把它讲清楚</span>
+            </button>
+            <button class="suggestion" data-prompt="帮我把下面的内容总结成要点：&#10;&#10;">
+              <span class="suggestion-title">总结与提炼</span>
+              <span class="suggestion-desc">把长文整理成关键信息</span>
+            </button>
+            <button class="suggestion" data-prompt="请分析我上传的图片，并告诉我其中的关键信息。">
+              <span class="suggestion-title">分析图片或文件</span>
+              <span class="suggestion-desc">上传后让我帮你解读</span>
+            </button>
+          </div>
+          <button class="welcome-config" id="welcomeSettingsBtn" hidden>配置模型开始使用</button>
         </div>
         <div class="messages" id="messages"></div>
       </section>
 
       <footer class="composer">
-        <div class="composer-box">
-          <textarea id="input" rows="1" placeholder="输入消息，Enter 发送，Shift + Enter 换行"></textarea>
-          <div class="composer-actions">
-            <button class="stop-btn" id="stopBtn" hidden>■ 停止</button>
-            <button class="send-btn" id="sendBtn" disabled>发送 <span>↑</span></button>
+        <div class="composer-wrap">
+          <div class="composer-box" id="composerBox">
+            <div class="pending-files" id="pendingFiles" hidden></div>
+            <textarea id="input" rows="1" placeholder="给 AI 发送消息"></textarea>
+            <div class="composer-bar">
+              <button class="icon-btn attach-btn" id="attachBtn" title="上传图片或文件" aria-label="上传图片或文件">
+                <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48"/></svg>
+              </button>
+              <input type="file" id="fileInput" multiple hidden accept="image/*,application/pdf,.txt,.md,.markdown,.csv,.json,.js,.ts,.jsx,.tsx,.html,.css,.py,.java,.c,.cpp,.go,.rs,.sql,.yaml,.yml,.xml,.log" />
+              <div class="composer-spacer"></div>
+              <button class="send-btn" id="sendBtn" title="发送" aria-label="发送" disabled>
+                <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 19V5"/><path d="M5 12l7-7 7 7"/></svg>
+              </button>
+            </div>
           </div>
+          <div class="composer-hint" id="composerHint">内容由 AI 生成，请仔细甄别</div>
         </div>
-        <div class="composer-hint" id="composerHint"></div>
       </footer>
     </main>
   </div>
@@ -80,7 +121,9 @@
           <button class="tab" data-tab="general" role="tab">通用</button>
           <button class="tab" data-tab="data" role="tab">数据</button>
         </div>
-        <button class="icon-btn" data-close aria-label="关闭">✕</button>
+        <button class="icon-btn" data-close aria-label="关闭">
+          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M18 6L6 18M6 6l12 12"/></svg>
+        </button>
       </div>
 
       <div class="modal-body">
@@ -163,15 +206,15 @@
           <label class="field">
             <span>主题</span>
             <select id="themeSelect">
-              <option value="dark">深色</option>
               <option value="light">浅色</option>
+              <option value="dark">深色</option>
             </select>
           </label>
         </section>
 
         <section class="tab-pane" data-pane="data">
           <div class="info-box">
-            所有对话、模型配置与密钥都存储在浏览器 localStorage 中。清除浏览器数据会丢失记录，建议定期导出备份；备份文件包含 API 密钥，请妥善保管。
+            对话与模型配置存储在浏览器 localStorage，图片和文件存储在 IndexedDB。清除浏览器数据会丢失记录，建议定期导出备份；备份文件包含 API 密钥与附件，请妥善保管。
           </div>
           <div class="data-actions">
             <button class="btn" id="exportBtn">导出全部数据</button>
@@ -182,6 +225,13 @@
         </section>
       </div>
     </div>
+  </div>
+
+  <div class="lightbox" id="lightbox" hidden>
+    <div class="lightbox-backdrop" data-lightbox-close></div>
+    <img id="lightboxImg" alt="" />
+    <div class="lightbox-caption" id="lightboxCaption"></div>
+    <button class="lightbox-close" data-lightbox-close aria-label="关闭">✕</button>
   </div>
 
   <div class="toast" id="toast" hidden></div>
