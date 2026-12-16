@@ -132,9 +132,9 @@ export function getMessages(id) {
   return raw.filter((m) => m && (m.role === 'user' || m.role === 'assistant'));
 }
 
-export function saveMessages(id, messages) {
+export function saveMessages(id, messages, { touch = true } = {}) {
   const ok = write(KEYS.conv(id), messages);
-  if (ok) touchConversation(id);
+  if (ok && touch) touchConversation(id);
   return ok;
 }
 
@@ -186,10 +186,14 @@ async function withStore(mode, run) {
   return new Promise((resolve, reject) => {
     const tx = db.transaction(DB_STORE, mode);
     const store = tx.objectStore(DB_STORE);
-    let result;
-    const request = run(store);
-    if (request) request.onsuccess = () => { result = request.result; };
-    tx.oncomplete = () => resolve(result);
+    const requests = run(store);
+    // run 可以返回单个请求，也可以返回请求数组（批量读写共用一个事务）
+    const batch = Array.isArray(requests) ? requests : requests ? [requests] : [];
+    const results = new Array(batch.length);
+    batch.forEach((request, index) => {
+      request.onsuccess = () => { results[index] = request.result; };
+    });
+    tx.oncomplete = () => resolve(Array.isArray(requests) ? results : results[0]);
     tx.onerror = () => reject(tx.error || new Error('IndexedDB 操作失败'));
     tx.onabort = () => reject(tx.error || new Error('IndexedDB 操作中止'));
   });
@@ -199,8 +203,33 @@ export function saveAttachment(attachment) {
   return withStore('readwrite', (store) => store.put(attachment));
 }
 
+/* 批量写入附件：同一事务内提交，减少导入时的往返次数 */
+export function saveAttachments(items) {
+  const list = (Array.isArray(items) ? items : []).filter((item) => item && item.id);
+  if (!list.length) return Promise.resolve([]);
+  return withStore('readwrite', (store) => list.map((item) => store.put(item)));
+}
+
+/* 只取 key，用于导入时判断哪些旧附件需要清理 */
+export async function listAttachmentIds() {
+  const keys = await withStore('readonly', (store) => store.getAllKeys());
+  return Array.isArray(keys) ? keys : [];
+}
+
 export function getAttachment(id) {
   return withStore('readonly', (store) => store.get(id));
+}
+
+/* 批量读取附件：同一事务内取回多个 key，避免逐条串行等待 */
+export async function getAttachments(ids) {
+  const unique = [...new Set((Array.isArray(ids) ? ids : []).filter(Boolean))];
+  if (!unique.length) return new Map();
+  const results = await withStore('readonly', (store) => unique.map((id) => store.get(id)));
+  const map = new Map();
+  unique.forEach((id, index) => {
+    if (results[index]) map.set(id, results[index]);
+  });
+  return map;
 }
 
 export async function deleteAttachments(ids) {
@@ -224,6 +253,32 @@ export async function clearAttachments() {
 }
 
 /* ---------- 导入 / 导出 ---------- */
+function snapshotNamespace() {
+  const snapshot = new Map();
+  try {
+    Object.keys(localStorage)
+      .filter((key) => key.startsWith(NS))
+      .forEach((key) => snapshot.set(key, localStorage.getItem(key)));
+  } catch {
+    /* 忽略 */
+  }
+  return snapshot;
+}
+
+function restoreNamespace(snapshot) {
+  try {
+    Object.keys(localStorage)
+      .filter((key) => key.startsWith(NS) && !snapshot.has(key))
+      .forEach((key) => localStorage.removeItem(key));
+    snapshot.forEach((value, key) => {
+      if (value === null) localStorage.removeItem(key);
+      else localStorage.setItem(key, value);
+    });
+  } catch {
+    /* 忽略 */
+  }
+}
+
 export async function exportAll() {
   let attachments = [];
   try {
@@ -251,41 +306,51 @@ export async function importAll(data) {
   const conversations = Array.isArray(data.conversations) ? data.conversations : [];
   const attachments = Array.isArray(data.attachments) ? data.attachments : [];
 
-  clearAll();
-  const settings = { ...defaultSettings(), ...(data.settings || {}) };
-  saveSettings(settings);
-  saveModels(models);
-
+  // 先把要写入的内容整理好，格式问题在改动现有数据之前就暴露出来
   const index = [];
+  const payload = [];
   for (const c of conversations) {
     if (!c || !Array.isArray(c.messages)) continue;
     const id = c.id || uid();
-    const meta = {
+    index.push({
       id,
       title: String(c.title || '导入的对话'),
       createdAt: Number(c.createdAt) || Date.now(),
       updatedAt: Number(c.updatedAt) || Date.now(),
-    };
-    index.push(meta);
-    write(KEYS.conv(id), c.messages);
-  }
-  saveConversations(index.sort((a, b) => b.updatedAt - a.updatedAt));
-
-  try {
-    const db = await openDb();
-    await new Promise((resolve, reject) => {
-      const tx = db.transaction(DB_STORE, 'readwrite');
-      const store = tx.objectStore(DB_STORE);
-      store.clear();
-      for (const att of attachments) {
-        if (att && att.id) store.put(att);
-      }
-      tx.oncomplete = resolve;
-      tx.onerror = () => reject(tx.error);
     });
+    payload.push({ id, messages: c.messages });
+  }
+  if (!index.length && !models.length) throw new Error('备份里没有可导入的对话或模型');
+
+  const settings = { ...defaultSettings(), ...(data.settings || {}) };
+  // 写入前先快照现有数据，任一写入失败都回滚，避免"清空成功、写入失败"导致数据全丢
+  const snapshot = snapshotNamespace();
+  try {
+    clearAll();
+    if (!saveSettings(settings)) throw new Error('写入设置失败');
+    if (!saveModels(models)) throw new Error('写入模型失败');
+    for (const item of payload) {
+      if (!write(KEYS.conv(item.id), item.messages)) throw new Error('写入对话失败');
+    }
+    if (!saveConversations(index.sort((a, b) => b.updatedAt - a.updatedAt))) {
+      throw new Error('写入对话索引失败');
+    }
   } catch {
-    /* 附件恢复失败时保留对话文本 */
+    restoreNamespace(snapshot);
+    throw new Error('导入失败：浏览器存储空间不足，原有数据已恢复');
   }
 
-  return { models, conversations: index.length, settings };
+  // 附件覆盖同 id 后，再清理备份中不存在的旧附件；失败也不影响已写入的对话文本
+  let attachmentsOk = true;
+  try {
+    const existingIds = await listAttachmentIds();
+    const keep = new Set(attachments.filter((att) => att && att.id).map((att) => att.id));
+    await saveAttachments(attachments);
+    const removeIds = existingIds.filter((id) => !keep.has(id));
+    if (removeIds.length) await deleteAttachments(removeIds);
+  } catch {
+    attachmentsOk = false;
+  }
+
+  return { models, conversations: index.length, settings, attachmentsOk };
 }

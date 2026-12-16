@@ -9,6 +9,15 @@ const MAX_FILE_SIZE = 10 * 1024 * 1024;
 const MAX_TEXT_SIZE = 200 * 1024;
 const MAX_TOTAL_SIZE = 20 * 1024 * 1024;
 
+/* 发送给模型的历史字符预算，超出时从最旧的消息开始丢弃 */
+const MAX_HISTORY_CHARS = 60000;
+/* 单张图片在预算中的折算字符数（图片体积不按字节计入） */
+const IMAGE_HISTORY_COST = 4000;
+/* 流式输出渲染的最小间隔（毫秒） */
+const RENDER_INTERVAL = 120;
+/* 流式过程中落盘的最小间隔（毫秒） */
+const STREAM_PERSIST_INTERVAL = 1200;
+
 const TEXT_EXTENSIONS = new Set([
   'txt', 'md', 'markdown', 'csv', 'json', 'js', 'mjs', 'ts', 'jsx', 'tsx',
   'html', 'htm', 'css', 'py', 'java', 'c', 'cpp', 'h', 'hpp', 'go', 'rs',
@@ -91,6 +100,7 @@ const state = {
   currentConvId: null,
   messages: [],
   streaming: false,
+  preparing: false,
   controller: null,
   editingModelId: null,
   pending: [],
@@ -100,6 +110,11 @@ const state = {
 const chatScroll = $('#chatScroll');
 let stickToBottom = true;
 let toastTimer = null;
+
+/* 准备阶段（保存附件、构建历史）也算忙，否则这段时间内的切换会打乱消息归属 */
+function isBusy() {
+  return state.streaming || state.preparing;
+}
 
 /* ============ 初始化 ============ */
 
@@ -137,7 +152,7 @@ function bindEvents() {
     updateSendState();
   });
   $('#input').addEventListener('keydown', handleInputKeydown);
-  $('#input').addEventListener('paste', handlePasteFiles);
+  document.addEventListener('paste', handlePasteFiles);
 
   $('#newChatBtn').addEventListener('click', newChat);
   $('#welcomeNewBtn')?.addEventListener('click', newChat);
@@ -244,10 +259,22 @@ function bindEvents() {
     stickToBottom = isNearBottom();
   });
 
-  window.addEventListener('beforeunload', () => {
-    if (state.streaming) state.controller?.abort();
-    if (state.currentConvId) store.saveMessages(state.currentConvId, state.messages);
+  // 页面被关闭 / 切到后台时立刻落盘，避免流式内容丢失
+  window.addEventListener('pagehide', () => flushPendingState(true));
+  window.addEventListener('beforeunload', () => flushPendingState(true));
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'hidden') flushPendingState(false);
   });
+}
+
+/* 页面即将离开时调用的最后一次落盘；abort 为真表示需要中断进行中的请求 */
+function flushPendingState(abort) {
+  if (abort && state.streaming) {
+    state.controller?.abort();
+    const last = state.messages[state.messages.length - 1];
+    if (last?.role === 'assistant' && !last.error) last.stopped = true;
+  }
+  if (state.currentConvId) store.saveMessages(state.currentConvId, state.messages, { touch: false });
 }
 
 /* ============ 主题 / 侧栏 ============ */
@@ -630,7 +657,7 @@ function handleConversationRename(event) {
 }
 
 function openConversation(id) {
-  if (state.streaming) {
+  if (isBusy()) {
     toast('正在生成回复，请先停止');
     return;
   }
@@ -649,7 +676,7 @@ function openConversation(id) {
 }
 
 function deleteConversation(id) {
-  if (state.streaming) {
+  if (isBusy()) {
     toast('正在生成回复，请先停止');
     return;
   }
@@ -679,7 +706,7 @@ function deleteConversation(id) {
 }
 
 function newChat() {
-  if (state.streaming) {
+  if (isBusy()) {
     toast('正在生成回复，请先停止');
     return;
   }
@@ -728,7 +755,7 @@ function createMessageEl(message) {
       content.textContent = message.content;
       main.appendChild(content);
     }
-    main.appendChild(createMessageActions(message));
+    main.appendChild(createMessageFoot(message));
     el.appendChild(main);
     return el;
   }
@@ -757,9 +784,18 @@ function createMessageEl(message) {
   note.hidden = !message.stopped;
   note.textContent = message.stopped ? '已停止生成' : '';
 
-  main.append(error, note, createMessageActions(message));
+  main.append(error, createMessageFoot(message, note));
   el.appendChild(main);
   return el;
+}
+
+/* 消息底部操作栏：状态徽标 + 复制 / 重新生成 */
+function createMessageFoot(message, noteEl = null) {
+  const foot = document.createElement('div');
+  foot.className = 'msg-foot';
+  if (noteEl) foot.appendChild(noteEl);
+  foot.appendChild(createMessageActions(message));
+  return foot;
 }
 
 function createReasoningEl(text) {
@@ -1100,19 +1136,59 @@ function renderPendingFiles() {
   }
 }
 
-function handlePasteFiles(event) {
-  const items = event.clipboardData?.items || [];
-  const files = [];
-  for (const item of items) {
-    if (item.kind === 'file') {
-      const file = item.getAsFile();
-      if (file) files.push(file);
-    }
+/* 剪贴板中的文件：优先 files（从资源管理器复制文件时可用），其次 items（截图等） */
+function clipboardFiles(clipboardData) {
+  if (!clipboardData) return [];
+  const files = Array.from(clipboardData.files || []);
+  if (files.length) return files;
+  const fromItems = [];
+  for (const item of clipboardData.items || []) {
+    if (item.kind !== 'file') continue;
+    const file = item.getAsFile();
+    if (file) fromItems.push(file);
   }
+  return fromItems;
+}
+
+/* 截图粘贴过来的文件通常叫 image.png，补一个带时间的可读名称 */
+function namePastedFile(file) {
+  if (file.name && !/^(image|blob)\b/i.test(file.name)) return file;
+  const type = file.type || 'image/png';
+  const ext = (type.split('/')[1] || 'png').replace('jpeg', 'jpg');
+  const stamp = new Date().toISOString().slice(11, 19).replace(/:/g, '');
+  return new File([file], `粘贴的图片-${stamp}.${ext}`, { type });
+}
+
+/* 粘贴纯文本超过该字符数时，自动转成 .txt 附件而不是塞进输入框 */
+const PASTE_TEXT_FILE_THRESHOLD = 2000;
+
+function handlePasteFiles(event) {
+  // 设置弹窗内保持浏览器默认粘贴行为
+  if (!$('#settingsModal').hidden) return;
+
+  const files = clipboardFiles(event.clipboardData);
   if (files.length) {
     event.preventDefault();
-    handleFiles(files);
+    handleFiles(files.map(namePastedFile));
+    $('#input').focus();
+    return;
   }
+
+  const text = event.clipboardData?.getData('text/plain') || '';
+  if (text.length < PASTE_TEXT_FILE_THRESHOLD) return; // 短文本照常输入到输入框
+
+  event.preventDefault();
+  addPastedText(text);
+}
+
+/* 长文本转为文本附件，复用后台上传的读取与大小校验逻辑 */
+async function addPastedText(text) {
+  const stamp = new Date().toISOString().slice(11, 19).replace(/:/g, '');
+  const file = new File([text], `粘贴的文本-${stamp}.txt`, { type: 'text/plain' });
+  const before = state.pending.length;
+  await handleFiles([file]);
+  if (state.pending.length > before) toast('长文本已转为文本附件');
+  $('#input').focus();
 }
 
 async function getAttachmentData(meta) {
@@ -1166,7 +1242,7 @@ function closeLightbox() {
 
 function handleInputKeydown(event) {
   if (event.isComposing || event.keyCode === 229) return;
-  if (state.streaming) return;
+  if (isBusy()) return;
   const enterSends = state.settings.sendMode === 'enter';
   if (event.key !== 'Enter') return;
 
@@ -1198,7 +1274,7 @@ function validateAttachments(model, attachments) {
 }
 
 async function sendMessage() {
-  if (state.streaming) return;
+  if (isBusy()) return;
 
   const input = $('#input');
   const text = input.value.trim();
@@ -1213,6 +1289,21 @@ async function sendMessage() {
   }
   if (!validateAttachments(model, pending)) return;
 
+  // 立即置位忙状态：保存附件、构建历史期间的切换/新建/重复发送都会被拦截
+  state.preparing = true;
+  updateSendState();
+
+  try {
+    await deliverMessage(input, text, pending, model);
+  } catch (err) {
+    toast(`发送失败：${err?.message || '未知错误'}`);
+  } finally {
+    state.preparing = false;
+    updateSendState();
+  }
+}
+
+async function deliverMessage(input, text, pending, model) {
   if (!state.currentConvId) {
     const conv = store.createConversation();
     state.currentConvId = conv.id;
@@ -1270,13 +1361,54 @@ async function sendMessage() {
   await runAssistantReply(history, model);
 }
 
+function estimateMessageCost(message) {
+  let cost = (message.content || '').length;
+  for (const attachment of message.attachments || []) {
+    cost += attachment.kind === 'image' ? IMAGE_HISTORY_COST : Number(attachment.size) || 0;
+  }
+  return cost;
+}
+
 async function buildHistory(messages) {
-  const history = [];
-  for (const message of messages) {
+  // 从最新一条向前裁剪，把历史控制在字符预算内，避免长对话超出模型上下文
+  const selected = [];
+  let budget = MAX_HISTORY_CHARS;
+  for (let i = messages.length - 1; i >= 0; i -= 1) {
+    const message = messages[i];
     if (message.error) continue;
+    if (!message.content && !(message.attachments || []).length) continue;
+    const cost = estimateMessageCost(message);
+    // 最新一条无论如何保留，保证本轮提问一定能发出去
+    if (selected.length && cost > budget) break;
+    budget = Math.max(0, budget - cost);
+    selected.push(message);
+  }
+  selected.reverse();
+
+  // 裁剪后若以 assistant 开头，则丢弃，保证上下文从用户消息开始
+  while (selected.length && selected[0].role !== 'user') selected.shift();
+
+  // 一次事务批量读取缺失的附件，避免逐条串行打开事务
+  const missing = new Set();
+  for (const message of selected) {
+    for (const meta of message.attachments || []) {
+      if (meta?.id && !state.attachmentCache.has(meta.id)) missing.add(meta.id);
+    }
+  }
+  if (missing.size) {
+    try {
+      const loaded = await store.getAttachments([...missing]);
+      for (const [id, attachment] of loaded) state.attachmentCache.set(id, attachment);
+    } catch {
+      /* 读取失败时按缺失处理，该附件不参与本轮请求 */
+    }
+  }
+
+  const history = [];
+  for (const message of selected) {
     const attachments = [];
     for (const meta of message.attachments || []) {
-      const full = await getAttachmentData(meta);
+      const full = meta?.id ? state.attachmentCache.get(meta.id) : null;
       if (full) attachments.push(full);
     }
     if (!message.content && !attachments.length) continue;
@@ -1314,10 +1446,16 @@ async function runAssistantReply(history, model) {
   const noteEl = el.querySelector('.msg-note');
   let reasoningBox = null;
   let reasoningText = null;
-  let renderScheduled = false;
+  let renderTimer = null;
+  let lastRenderAt = 0;
+  let contentDirty = true;
 
   const paint = () => {
-    contentEl.innerHTML = renderMarkdown(assistant.content);
+    // 只有正文变化才重新解析 Markdown，思考过程更新不触发整段重排
+    if (contentDirty) {
+      contentEl.innerHTML = renderMarkdown(assistant.content);
+      contentDirty = false;
+    }
     if (assistant.reasoning) {
       if (!reasoningBox) {
         reasoningBox = createReasoningEl('');
@@ -1332,13 +1470,15 @@ async function runAssistantReply(history, model) {
     if (stickToBottom) scrollToBottom();
   };
 
+  // 按固定间隔节流：流式 token 高频到达时避免每帧全量重排 Markdown
   const schedulePaint = () => {
-    if (renderScheduled) return;
-    renderScheduled = true;
-    requestAnimationFrame(() => {
-      renderScheduled = false;
+    if (renderTimer !== null) return;
+    const wait = Math.max(0, RENDER_INTERVAL - (performance.now() - lastRenderAt));
+    renderTimer = setTimeout(() => {
+      renderTimer = null;
+      lastRenderAt = performance.now();
       paint();
-    });
+    }, wait);
   };
 
   state.streaming = true;
@@ -1346,14 +1486,28 @@ async function runAssistantReply(history, model) {
   updateSendState();
   el.classList.add('streaming');
 
+  let lastPersistAt = Date.now();
+
   try {
     for await (const chunk of streamChat(model, history, {
       systemPrompt: state.settings.systemPrompt,
       signal: state.controller.signal,
     })) {
-      if (chunk.type === 'reasoning') assistant.reasoning += chunk.text;
-      else assistant.content += chunk.text;
+      if (chunk.type === 'reasoning') {
+        assistant.reasoning += chunk.text;
+      } else {
+        assistant.content += chunk.text;
+        contentDirty = true;
+      }
       schedulePaint();
+
+      // 定期落盘，浏览器崩溃或被系统回收时最多丢 1 秒左右的内容
+      if (Date.now() - lastPersistAt >= STREAM_PERSIST_INTERVAL) {
+        lastPersistAt = Date.now();
+        if (state.currentConvId) {
+          store.saveMessages(state.currentConvId, state.messages, { touch: false });
+        }
+      }
     }
     if (!assistant.content && !assistant.reasoning && !assistant.error) {
       assistant.error = '模型没有返回任何内容，请检查模型配置或稍后重试。';
@@ -1362,6 +1516,10 @@ async function runAssistantReply(history, model) {
     if (err?.name === 'AbortError') assistant.stopped = true;
     else assistant.error = friendlyError(err);
   } finally {
+    if (renderTimer !== null) {
+      clearTimeout(renderTimer);
+      renderTimer = null;
+    }
     state.streaming = false;
     state.controller = null;
     el.classList.remove('streaming');
@@ -1379,7 +1537,7 @@ function stopStreaming() {
 }
 
 async function regenerate() {
-  if (state.streaming) return;
+  if (isBusy()) return;
 
   const last = state.messages[state.messages.length - 1];
   if (!last || last.role !== 'assistant') return;
@@ -1392,12 +1550,22 @@ async function regenerate() {
   }
   if (!state.currentConvId) return;
 
-  const history = await buildHistory(state.messages.slice(0, -1));
-  state.messages.pop();
-  getMessageEl(last.id)?.remove();
-  persistMessages();
+  state.preparing = true;
+  updateSendState();
 
-  await runAssistantReply(history, model);
+  try {
+    const history = await buildHistory(state.messages.slice(0, -1));
+    state.messages.pop();
+    getMessageEl(last.id)?.remove();
+    persistMessages();
+
+    await runAssistantReply(history, model);
+  } catch (err) {
+    toast(`重新生成失败：${err?.message || '未知错误'}`);
+  } finally {
+    state.preparing = false;
+    updateSendState();
+  }
 }
 
 function friendlyError(err) {
@@ -1422,7 +1590,7 @@ function updateSendState() {
   }
 
   const hasPayload = $('#input').value.trim().length > 0 || state.pending.length > 0;
-  btn.disabled = !hasPayload;
+  btn.disabled = state.preparing || !hasPayload;
   btn.classList.remove('stopping');
   btn.innerHTML = icon('send', 18);
   btn.title = '发送';
@@ -1507,7 +1675,7 @@ async function importFile(file) {
     }
     if (!confirm('导入会覆盖当前所有对话与模型配置，确定继续？')) return;
 
-    await store.importAll(data);
+    const result = await store.importAll(data);
     state.settings = store.loadSettings();
     state.models = store.loadModels();
     state.currentConvId = null;
@@ -1523,7 +1691,7 @@ async function importFile(file) {
     renderPendingFiles();
     updateSendState();
     closeSettings();
-    toast('导入完成');
+    toast(result.attachmentsOk === false ? '导入完成，但附件恢复失败' : '导入完成');
   } catch (err) {
     toast(`导入失败：${err.message || '文件格式错误'}`);
   } finally {
@@ -1532,7 +1700,7 @@ async function importFile(file) {
 }
 
 async function clearData() {
-  if (state.streaming) {
+  if (isBusy()) {
     toast('正在生成回复，请先停止');
     return;
   }

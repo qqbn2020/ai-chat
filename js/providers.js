@@ -46,28 +46,45 @@ async function buildError(response) {
 }
 
 /* 通用 SSE 解析：逐事件产出 JSON 对象 */
+function sseData(eventText) {
+  return eventText
+    .split('\n')
+    .filter((line) => line.startsWith('data:'))
+    .map((line) => line.slice(5).trim())
+    .join('\n');
+}
+
 async function* parseSSE(response) {
   if (!response.body) return;
   const reader = response.body.getReader();
   const decoder = new TextDecoder();
   let buffer = '';
 
+  // 只在新到达的内容里找分隔符，避免对累积缓冲区反复做全局替换（原实现的 O(n²) 热点）
+  const takeEvent = () => {
+    const lf = buffer.indexOf('\n\n');
+    const crlf = buffer.indexOf('\r\n\r\n');
+    let index = lf;
+    let separator = 2;
+    if (crlf !== -1 && (index === -1 || crlf < index)) {
+      index = crlf;
+      separator = 4;
+    }
+    if (index === -1) return null;
+    const eventText = buffer.slice(0, index);
+    buffer = buffer.slice(index + separator);
+    return eventText;
+  };
+
   try {
     while (true) {
       const { done, value } = await reader.read();
       if (done) break;
       buffer += decoder.decode(value, { stream: true });
-      buffer = buffer.replace(/\r\n/g, '\n');
 
-      let index;
-      while ((index = buffer.indexOf('\n\n')) !== -1) {
-        const event = buffer.slice(0, index);
-        buffer = buffer.slice(index + 2);
-        const data = event
-          .split('\n')
-          .filter((line) => line.startsWith('data:'))
-          .map((line) => line.slice(5).trim())
-          .join('\n');
+      let eventText;
+      while ((eventText = takeEvent()) !== null) {
+        const data = sseData(eventText);
         if (!data) continue;
         if (data === '[DONE]') return;
         try {
@@ -78,19 +95,12 @@ async function* parseSSE(response) {
       }
     }
 
-    const tail = buffer.trim();
-    if (tail) {
-      const data = tail
-        .split('\n')
-        .filter((line) => line.startsWith('data:'))
-        .map((line) => line.slice(5).trim())
-        .join('\n');
-      if (data && data !== '[DONE]') {
-        try {
-          yield JSON.parse(data);
-        } catch {
-          /* 忽略 */
-        }
+    const tail = sseData(buffer);
+    if (tail && tail !== '[DONE]') {
+      try {
+        yield JSON.parse(tail);
+      } catch {
+        /* 忽略 */
       }
     }
   } finally {
