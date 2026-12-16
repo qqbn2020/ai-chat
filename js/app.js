@@ -97,19 +97,11 @@ const PRESETS = [
   },
   {
     id: 'modelscope',
-    label: '魔搭 ModelScope · Qwen3.8 Flash',
-    name: '魔搭 Qwen3.8 Flash',
+    label: '魔搭 ModelScope（自填模型 ID）',
+    name: '魔搭 ModelScope',
     provider: 'openai',
     baseUrl: 'https://api-inference.modelscope.cn/v1',
-    model: 'Qwen/Qwen3.8-Flash-Next',
-  },
-  {
-    id: 'modelscope-qwen4',
-    label: '魔搭 ModelScope · Qwen4 35B',
-    name: '魔搭 Qwen4 35B',
-    provider: 'openai',
-    baseUrl: 'https://api-inference.modelscope.cn/v1',
-    model: 'Qwen/Qwen4-35B-A3B',
+    model: '',
   },
 ];
 
@@ -244,6 +236,7 @@ function bindEvents() {
   $('#mfCancelBtn').addEventListener('click', closeModelForm);
   $('#mfPreset').addEventListener('change', (event) => applyPreset(event.target.value));
   $('#mfProvider').addEventListener('change', updateBaseHint);
+  $('#mfBaseUrl').addEventListener('input', updateBaseHint);
   $('#mfTemp').addEventListener('input', (event) => {
     $('#mfTempVal').textContent = Number(event.target.value).toFixed(1);
   });
@@ -474,13 +467,28 @@ function applyPreset(presetId) {
 
 function updateBaseHint() {
   const isGemini = $('#mfProvider').value === 'gemini';
+  const baseUrl = $('#mfBaseUrl').value.trim().toLowerCase();
+  const isModelScope = !isGemini && baseUrl.includes('modelscope.cn');
+
   $('#mfBaseUrl').placeholder = isGemini
     ? 'https://generativelanguage.googleapis.com/v1beta'
     : 'https://api.openai.com/v1';
-  $('#mfModel').placeholder = isGemini ? 'gemini-2.5-flash' : 'gpt-4o-mini';
-  $('#mfBaseHint').textContent = isGemini
-    ? '留空使用默认地址；Gemini 官方接口支持浏览器直连。'
-    : '留空使用默认地址；Ollama 本地使用需设置 OLLAMA_ORIGINS=*。';
+
+  if (isGemini) {
+    $('#mfModel').placeholder = 'gemini-2.5-flash';
+    $('#mfBaseHint').textContent = '留空使用默认地址；Gemini 官方接口支持浏览器直连。';
+    return;
+  }
+
+  if (isModelScope) {
+    $('#mfModel').placeholder = 'Qwen/Qwen3.8-Flash-Next';
+    $('#mfBaseHint').textContent =
+      '魔搭推理服务：模型 ID 需填魔搭可用的模型（如 Qwen/Qwen3.8-Flash-Next）；提示 has no provider supported 表示该模型当前无可用上游。';
+    return;
+  }
+
+  $('#mfModel').placeholder = 'gpt-4o-mini';
+  $('#mfBaseHint').textContent = '留空使用默认地址；Ollama 本地使用需设置 OLLAMA_ORIGINS=*。';
 }
 
 function openModelForm(id = null) {

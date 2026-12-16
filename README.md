@@ -48,12 +48,11 @@ python -m http.server 8765
 | DeepSeek | OpenAI 兼容 | `https://api.deepseek.com/v1` | `deepseek-chat` |
 | OpenRouter | OpenAI 兼容 | `https://openrouter.ai/api/v1` | `openai/gpt-4o-mini` |
 | Ollama | OpenAI 兼容 | `http://localhost:11434/v1` | `llama3.1` |
-| 魔搭 ModelScope · Qwen3.8 Flash | OpenAI 兼容 | `https://api-inference.modelscope.cn/v1` | `Qwen/Qwen3.8-Flash-Next` |
-| 魔搭 ModelScope · Qwen4 35B | OpenAI 兼容 | 同上 | `Qwen/Qwen4-35B-A3B` |
+| 魔搭 ModelScope | OpenAI 兼容 | `https://api-inference.modelscope.cn/v1` | 自填（如 `Qwen/Qwen3.8-Flash-Next`） |
 
 API Key 只保存在当前浏览器 localStorage，不会上传到任何项目服务器。Gemini Key 可在 Google AI Studio 获取；魔搭令牌在 ModelScope「头像 → 访问令牌」获取，形如 `ms-xxx`。
 
-魔搭推理服务的模型列表里并非每个模型都有可用上游：返回 `has no provider supported` 说明该 ID 当前不可调用，换一个 ID 即可；返回 `Too many requests` 属于上游限流，应用会自动退避重试 2 次。
+魔搭预设只预填接口地址，模型 ID 需要自己填魔搭上可用的模型（在魔搭「模型广场 → 推理 API」里能看到的 ID）。并非每个模型都有可用上游：返回 `has no provider supported` 说明该 ID 当前不可调用，换一个即可；返回 `Too many requests` 属于上游限流，应用会自动退避重试 2 次。
 
 ## 图片与文件
 
