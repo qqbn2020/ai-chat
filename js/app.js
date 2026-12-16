@@ -17,6 +17,9 @@ const IMAGE_HISTORY_COST = 4000;
 const RENDER_INTERVAL = 120;
 /* 流式过程中落盘的最小间隔（毫秒） */
 const STREAM_PERSIST_INTERVAL = 1200;
+/* 上游限流 / 临时故障的自动重试间隔（毫秒），次数即数组长度 */
+const RETRY_DELAYS = [3000, 8000];
+const RETRY_STATUSES = new Set([429, 502, 503, 504]);
 
 const TEXT_EXTENSIONS = new Set([
   'txt', 'md', 'markdown', 'csv', 'json', 'js', 'mjs', 'ts', 'jsx', 'tsx',
@@ -91,6 +94,22 @@ const PRESETS = [
     provider: 'openai',
     baseUrl: 'http://localhost:11434/v1',
     model: 'llama3.1',
+  },
+  {
+    id: 'modelscope',
+    label: '魔搭 ModelScope · Qwen3.8 Flash',
+    name: '魔搭 Qwen3.8 Flash',
+    provider: 'openai',
+    baseUrl: 'https://api-inference.modelscope.cn/v1',
+    model: 'Qwen/Qwen3.8-Flash-Next',
+  },
+  {
+    id: 'modelscope-qwen4',
+    label: '魔搭 ModelScope · Qwen4 35B',
+    name: '魔搭 Qwen4 35B',
+    provider: 'openai',
+    baseUrl: 'https://api-inference.modelscope.cn/v1',
+    model: 'Qwen/Qwen4-35B-A3B',
   },
 ];
 
@@ -1449,6 +1468,7 @@ async function runAssistantReply(history, model) {
   let renderTimer = null;
   let lastRenderAt = 0;
   let contentDirty = true;
+  let statusNote = '';
 
   const paint = () => {
     // 只有正文变化才重新解析 Markdown，思考过程更新不触发整段重排
@@ -1466,7 +1486,9 @@ async function runAssistantReply(history, model) {
     }
     errorEl.hidden = !assistant.error;
     errorEl.textContent = assistant.error || '';
-    noteEl.hidden = !assistant.stopped;
+    const noteText = statusNote || (assistant.stopped ? '已停止生成' : '');
+    noteEl.hidden = !noteText;
+    noteEl.textContent = noteText;
     if (stickToBottom) scrollToBottom();
   };
 
@@ -1489,24 +1511,41 @@ async function runAssistantReply(history, model) {
   let lastPersistAt = Date.now();
 
   try {
-    for await (const chunk of streamChat(model, history, {
-      systemPrompt: state.settings.systemPrompt,
-      signal: state.controller.signal,
-    })) {
-      if (chunk.type === 'reasoning') {
-        assistant.reasoning += chunk.text;
-      } else {
-        assistant.content += chunk.text;
-        contentDirty = true;
-      }
-      schedulePaint();
+    // 上游限流（429）或临时故障时自动退避重试，用户仍可随时停止
+    for (let attempt = 0; ; attempt += 1) {
+      try {
+        for await (const chunk of streamChat(model, history, {
+          systemPrompt: state.settings.systemPrompt,
+          signal: state.controller.signal,
+        })) {
+          if (chunk.type === 'reasoning') {
+            assistant.reasoning += chunk.text;
+          } else {
+            assistant.content += chunk.text;
+            contentDirty = true;
+          }
+          schedulePaint();
 
-      // 定期落盘，浏览器崩溃或被系统回收时最多丢 1 秒左右的内容
-      if (Date.now() - lastPersistAt >= STREAM_PERSIST_INTERVAL) {
-        lastPersistAt = Date.now();
-        if (state.currentConvId) {
-          store.saveMessages(state.currentConvId, state.messages, { touch: false });
+          // 定期落盘，浏览器崩溃或被系统回收时最多丢 1 秒左右的内容
+          if (Date.now() - lastPersistAt >= STREAM_PERSIST_INTERVAL) {
+            lastPersistAt = Date.now();
+            if (state.currentConvId) {
+              store.saveMessages(state.currentConvId, state.messages, { touch: false });
+            }
+          }
         }
+        break;
+      } catch (err) {
+        if (err?.name === 'AbortError') throw err;
+        const canRetry =
+          RETRY_STATUSES.has(err?.status) && !assistant.content && attempt < RETRY_DELAYS.length;
+        if (!canRetry) throw err;
+
+        const delay = RETRY_DELAYS[attempt];
+        statusNote = `上游限流，${Math.round(delay / 1000)} 秒后自动重试（${attempt + 1}/${RETRY_DELAYS.length}）`;
+        schedulePaint();
+        await waitWithSignal(delay, state.controller.signal);
+        statusNote = '';
       }
     }
     if (!assistant.content && !assistant.reasoning && !assistant.error) {
@@ -1520,6 +1559,7 @@ async function runAssistantReply(history, model) {
       clearTimeout(renderTimer);
       renderTimer = null;
     }
+    statusNote = '';
     state.streaming = false;
     state.controller = null;
     el.classList.remove('streaming');
@@ -1534,6 +1574,24 @@ async function runAssistantReply(history, model) {
 
 function stopStreaming() {
   state.controller?.abort();
+}
+
+/* 可被“停止生成”打断的等待 */
+function waitWithSignal(ms, signal) {
+  return new Promise((resolve, reject) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      const err = new Error('已停止生成');
+      err.name = 'AbortError';
+      reject(err);
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    if (signal?.aborted) onAbort();
+    else signal?.addEventListener('abort', onAbort, { once: true });
+  });
 }
 
 async function regenerate() {

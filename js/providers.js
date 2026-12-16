@@ -42,7 +42,10 @@ async function buildError(response) {
     503: '模型服务暂时不可用',
   };
   const hint = hints[response.status] || `请求失败（HTTP ${response.status}）`;
-  return new Error(detail ? `${hint}：${detail}` : hint);
+  const error = new Error(detail ? `${hint}：${detail}` : hint);
+  // 带上状态码，便于上层判断是否值得重试（429 / 5xx）
+  error.status = response.status;
+  return error;
 }
 
 /* 通用 SSE 解析：逐事件产出 JSON 对象 */

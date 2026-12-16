@@ -9,7 +9,7 @@
 ## 功能
 
 - 多模型：Gemini、OpenAI 兼容（DeepSeek、OpenRouter、Ollama 等），可自定义 Base URL、模型 ID、温度、最大输出
-- 流式输出：SSE 实时渲染，支持停止、重新生成、复制；生成过程中自动落盘，刷新或切到后台不会丢失已生成的文字
+- 流式输出：SSE 实时渲染，支持停止、重新生成、复制；生成过程中自动落盘，刷新或切到后台不会丢失已生成的文字；遇上游限流（429 / 5xx）自动退避重试
 - 附件：图片与文件（选择 / 拖拽 / 粘贴）；粘贴的截图自动命名，从资源管理器复制的文件可直接粘贴成附件，超过 2000 字的纯文本自动转成 `.txt` 附件；Gemini 额外支持 PDF
 - 会话：自动标题、按时间分组、删除；长对话按字符预算自动裁剪历史，避免超出模型上下文
 - 界面：浅色 / 深色主题、移动端侧栏、Markdown（代码块、表格、引用、思考过程折叠）
@@ -48,8 +48,12 @@ python -m http.server 8765
 | DeepSeek | OpenAI 兼容 | `https://api.deepseek.com/v1` | `deepseek-chat` |
 | OpenRouter | OpenAI 兼容 | `https://openrouter.ai/api/v1` | `openai/gpt-4o-mini` |
 | Ollama | OpenAI 兼容 | `http://localhost:11434/v1` | `llama3.1` |
+| 魔搭 ModelScope · Qwen3.8 Flash | OpenAI 兼容 | `https://api-inference.modelscope.cn/v1` | `Qwen/Qwen3.8-Flash-Next` |
+| 魔搭 ModelScope · Qwen4 35B | OpenAI 兼容 | 同上 | `Qwen/Qwen4-35B-A3B` |
 
-API Key 只保存在当前浏览器 localStorage，不会上传到任何项目服务器。Gemini Key 可在 Google AI Studio 获取。
+API Key 只保存在当前浏览器 localStorage，不会上传到任何项目服务器。Gemini Key 可在 Google AI Studio 获取；魔搭令牌在 ModelScope「头像 → 访问令牌」获取，形如 `ms-xxx`。
+
+魔搭推理服务的模型列表里并非每个模型都有可用上游：返回 `has no provider supported` 说明该 ID 当前不可调用，换一个 ID 即可；返回 `Too many requests` 属于上游限流，应用会自动退避重试 2 次。
 
 ## 图片与文件
 
